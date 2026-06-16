@@ -1076,6 +1076,8 @@ EVENT_TYPES = [
     "soup_risked",
     "soup_slip",
     "soup_handoff",
+    # Subgoal events
+    "subgoal_press",   # agent pressed a button that CLEARED active water (useful press)
     # Potting events
     "optimal_onion_potting",
     "optimal_tomato_potting",
@@ -1305,18 +1307,42 @@ class OvercookedGridworld(object):
             return self.get_serving_locations()
         return None
 
-    def _acquisition_goal(self, state):
-        """EMPTY-HANDED target = the dispenser for the object the team next needs:
-        a cooking/ready soup with NO dish in play -> fetch a DISH; else a pot that
-        can still take onions -> fetch an ONION; else None (nothing to acquire).
-        State-determined so going to a USELESS dispenser is not rewarded, and once
-        one agent grabs a dish the other re-targets onions (no double dish-fetch)."""
+    def _acquisition_need(self, state):
+        """What the team should FETCH next + that object's CARRY goal:
+        a cooking/ready soup with NO dish in play -> ('dish', dish-goal pots); else a
+        pot that can still take onions -> ('onion', fillable pots); else (None, None).
+        The carry goal lets the acquisition potential count fetch + carry cost-to-go
+        so picking the object up is smooth (no Phi drop)."""
         dish_in_play = len(state.player_objects_by_type.get('dish', [])) > 0
-        if self._dish_goal_pots(state) and not dish_in_play:
-            return self.get_dish_dispenser_locations()
-        if self._fillable_pots(state):
-            return self.get_onion_dispenser_locations()
-        return None
+        dish_pots = self._dish_goal_pots(state)
+        if dish_pots and not dish_in_play:
+            return 'dish', dish_pots
+        fillable = self._fillable_pots(state)
+        if fillable:
+            return 'onion', fillable
+        return None, None
+
+    def _acquisition_sources(self, state, need):
+        """All places an empty agent can ACQUIRE `need` from: the dispensers PLUS any
+        reachable counter already holding that object (so the agent grabs a nearby
+        counter onion instead of walking to the dispenser)."""
+        disp = (self.get_dish_dispenser_locations() if need == 'dish'
+                else self.get_onion_dispenser_locations())
+        counters = [c for c in self.reachable_counters
+                    if state.has_object(c) and state.get_object(c).name == need]
+        return list(disp), counters
+
+    def _acquisition_goal(self, state):
+        """EMPTY-HANDED target = the nearest SOURCE of the object the team next needs
+        (dispenser OR a counter already holding it). Player-centric shaping heads the
+        empty agent to whichever is closest. State-determined so a useless source is
+        not rewarded; once one agent grabs a dish the other re-targets onions."""
+        need, _ = self._acquisition_need(state)
+        if need is None:
+            return None
+        disp, counters = self._acquisition_sources(state, need)
+        srcs = disp + counters
+        return srcs or None
 
     def _fillable_pots(self, state):
         """Pots that can still take another onion (empty, or partially full and
@@ -1406,6 +1432,12 @@ class OvercookedGridworld(object):
                 dish_locs.append(counter)
             elif obj.name == 'soup':
                 soup_locs.append(counter)
+        # Penalty distance for a goal that is UNREACHABLE without crossing active
+        # water: larger than any real path (<= cell count) so an unreachable object
+        # is the WORST potential (never lures the agent into a water-gated pocket),
+        # and clearing the water via a subgoal press RAISES Phi -> rewards the press
+        # (the old "unreachable -> 0" made opening a far path score as NEGATIVE).
+        unreach = self._unreachable_penalty()
         total = 0.0
         for locs, goals in ((onion_locs, fillable), (dish_locs, dish_pots),
                             (soup_locs, serve)):
@@ -1413,20 +1445,55 @@ class OvercookedGridworld(object):
                 continue
             for loc in locs:
                 d = self._safe_walk_distance(loc, goals)
-                if d is not None:
-                    total += d
-        # ACQUISITION leg (team term): the team must also FETCH the next object it
-        # needs. Count the CLOSEST empty-handed agent's distance to that dispenser
-        # (min, so it is not double-counted across both empty agents). An empty agent
-        # walking toward the needed dispenser lowers the total -> raises Phi -> reward.
-        acq_goals = self._acquisition_goal(state)
-        if acq_goals:
-            empty_dists = [self._safe_walk_distance(p.position, acq_goals)
-                           for p in state.players if p.held_object is None]
-            empty_dists = [d for d in empty_dists if d is not None]
-            if empty_dists:
-                total += min(empty_dists)
+                total += d if d is not None else unreach
+        # ACQUISITION leg (team cost-to-go): the team must FETCH the next needed object
+        # and CARRY it to its goal. Add the MIN (over empty agents x sources) of
+        # fetch + carry, so (1) a nearby COUNTER object is preferred over a far
+        # dispenser, and (2) the carry leg is pre-counted -> picking the object up is
+        # SMOOTH (no Phi drop the moment it's grabbed). For a COUNTER source the carry
+        # (counter->goal) is ALREADY in `total` above, so only its fetch leg is added
+        # (no double count); a DISPENSER spawns a NEW object so both legs are added.
+        need, carry_goals = self._acquisition_need(state)
+        if need:
+            disp, counter_srcs = self._acquisition_sources(state, need)
+            # carry leg is agent-independent -> compute once per source
+            def _carry(s):
+                d = self._safe_walk_distance(s, carry_goals)
+                return unreach if d is None else d
+            disp_carry = {s: _carry(s) for s in disp}
+            cnt_carry = {s: _carry(s) for s in counter_srcs}
+            # Choose the (empty agent, source) with the MIN full cost-to-go = fetch +
+            # carry -- a FAIR "nearest" comparison over ALL sources, NOT a hardwired
+            # counter preference (a counter far from the pot must NOT beat a good
+            # dispenser). Then add full - already_counted: a COUNTER's carry is already
+            # in `total` (in-transit) so only its fetch is added; a DISPENSER spawns a
+            # NEW object so its full fetch+carry is added.
+            cands = []  # (full_cost_to_go, carry_already_counted_in_total)
+            for p in state.players:
+                if p.held_object is not None:
+                    continue
+                for s in disp:
+                    f = self._safe_walk_distance(p.position, [s])
+                    cands.append(((unreach if f is None else f) + disp_carry[s], 0.0))
+                for s in counter_srcs:
+                    f = self._safe_walk_distance(p.position, [s])
+                    cands.append(((unreach if f is None else f) + cnt_carry[s],
+                                  cnt_carry[s]))
+            if cands:
+                full, counted = min(cands, key=lambda x: x[0])
+                total += full - counted
         return total
+
+    def _unreachable_penalty(self):
+        """Distance for a goal UNREACHABLE without crossing active water: must exceed
+        any real reachable path (so unreachable = WORST potential, no lure) yet stay
+        BOUNDED so its F spike can't dominate. # of standable cells is a tight upper
+        bound on any shortest path (was W*H, ~2x looser). Cached (terrain is static)."""
+        p = getattr(self, '_unreach_pen_cache', None)
+        if p is None:
+            p = float(len(self.get_valid_player_positions()))
+            self._unreach_pen_cache = p
+        return p
 
     def distance_shaping_potentials(self, state):
         """Per-agent PBRS potential Phi(s), evaluated against the CURRENT terrain (so
@@ -1445,6 +1512,10 @@ class OvercookedGridworld(object):
             # Placing any object on a counter nearer its goal raises Phi -> reward.
             phi = -float(self._objectcentric_distance_total(state))
             return [phi for _ in state.players]
+        # Unreachable-without-water goal -> WORST potential (penalty > any real path),
+        # not 0, so it never lures and a subgoal press that opens the path raises Phi.
+        # A goal that does NOT EXIST (empty-handed with nothing to fetch) stays 0.
+        unreach = self._unreachable_penalty()
         potentials = []
         for player in state.players:
             goals = self._distance_shaping_goals(state, player)
@@ -1452,21 +1523,26 @@ class OvercookedGridworld(object):
                 potentials.append(0.0)
                 continue
             d = self._safe_walk_distance(player.position, goals)
-            potentials.append(0.0 if d is None else -float(d))
+            potentials.append(-unreach if d is None else -float(d))
         return potentials
 
-    def calculate_distance_based_shaped_reward(self, phi_old, new_state, gamma=0.99):
-        """Potential-based dense shaping (Ng et al. 1999): per agent,
-            F = DISTANCE_SHAPING_REW * (gamma * Phi(s') - Phi(s)).
-        `phi_old` is the per-agent potential captured BEFORE resolve_interacts (so a
-        subgoal press, which opens a shortcut, RAISES Phi(s') and is rewarded this
-        step). `gamma` should match the learner's discount for exact policy-
-        invariance (default 0.99). Scaled by DISTANCE_SHAPING_REW (0 -> disabled)."""
+    def calculate_distance_based_shaped_reward(self, phi_old, new_state, gamma=0.95):
+        """UNDISCOUNTED progress shaping: per agent,
+            F = DISTANCE_SHAPING_REW * (Phi(s') - Phi(s)).
+        Rewards NET PROGRESS on the cost-to-go (closer +, away -, STAY 0). Unlike
+        discounted PBRS (gamma*Phi'-Phi), there is NO (1-gamma)*Phi 'survival drift',
+        so the per-episode shaped reward stays bounded (telescopes to scale*(Phi_T-
+        Phi_0) ~ scale*|Phi_0|) and never cancels the per-step time_cost. Not strictly
+        policy-invariant for a gamma<1 learner, but the only induced bias is 'make
+        progress toward the goal on Phi', which is exactly the intent (Phi is a proper
+        cost-to-go after the unreachable-penalty/acquisition fixes). `gamma` kept for
+        signature compatibility (UNUSED). `phi_old` is captured BEFORE resolve_interacts
+        so a subgoal press registers as a Phi RISE. DISTANCE_SHAPING_REW (0 -> off)."""
         scale = self.reward_shaping_params.get("DISTANCE_SHAPING_REW", 0.0)
         if not scale:
             return [0.0 for _ in new_state.players]
         phi_new = self.distance_shaping_potentials(new_state)
-        return [scale * (gamma * pn - po) for po, pn in zip(phi_old, phi_new)]
+        return [scale * (pn - po) for po, pn in zip(phi_old, phi_new)]
 
     @staticmethod
     def from_layout_name(layout_name, **params_to_overwrite):
@@ -1745,11 +1821,20 @@ class OvercookedGridworld(object):
         # Finally, environment effects
         self.step_environment_effects(new_state)
 
+        # Re-activate expired subgoal water BEFORE computing phi_new, so a water
+        # RE-activation's Phi DROP is charged into THIS step's F (PBRS telescoping:
+        # phi_new == next step's phi_old). If ticked AFTER, the drop falls between
+        # steps uncharged and the press's positive F is never compensated -> the
+        # agent can farm shaping by re-pressing each disable cycle (amplified by the
+        # unreachable -(W*H) penalty). A press THIS step keeps a fresh timer (60->59),
+        # so phi_new still sees its water cleared and the press still registers as +F.
+        self._tick_subgoal_timers()
+
         # Dense reward: water-aware PBRS distance shaping. phi_old was captured
         # BEFORE resolve_interacts so a subgoal press this step raises the potential.
-        dist_shaped = self.calculate_distance_based_shaped_reward(phi_old, new_state)
+        dist_shaped = self.calculate_distance_based_shaped_reward(
+            phi_old, new_state, gamma=getattr(self, 'shaping_gamma', 0.95))
         shaped_reward_by_agent = [r + dr for r, dr in zip(shaped_reward_by_agent, dist_shaped)]
-        self._tick_subgoal_timers()
         infos = {
             "event_infos": events_infos,
             "sparse_reward_by_agent": sparse_reward_by_agent,
@@ -1796,6 +1881,7 @@ class OvercookedGridworld(object):
                     # Reward only a USEFUL press (one that actually cleared active
                     # water -> opened a shortcut). Pressing had NO reward before.
                     shaped_reward[player_idx] += self.reward_shaping_params["SUBGOAL_PRESS_REW"]
+                    events_infos["subgoal_press"][player_idx] = True  # logged -> wandb count
                 continue
 
             # NOTE: we always log pickup/drop before performing it, as that's
@@ -2920,7 +3006,7 @@ class OvercookedGridworld(object):
     ###################
     # one-step ahead #
     ###################
-    def one_step_lookahead(self, state, joint_action, encoded=True, as_tensor=False, device=None, obs_encoder="vector", horizon=400):
+    def one_step_lookahead(self, state, joint_action, encoded=True, as_tensor=False, device=None, obs_encoder="vector", horizon=400, feasible_fn=None):
         """
 
         :param state:
@@ -2943,6 +3029,14 @@ class OvercookedGridworld(object):
             else:
                 next_obs = next_state.deepcopy()
             return next_obs
+
+        def make_outcome(ja, _state, p):
+            # [joint_action, obs, prob] (+ optional joint-feasibility mask for THIS
+            # next-state, so the target can exclude infeasible joints -> Bug3 fix).
+            o = [ja, make_obs(_state), p]
+            if feasible_fn is not None:
+                o.append(feasible_fn(_state))
+            return o
 
         if as_tensor: assert device is not None, 'If using tensor, device must be specified'
 
@@ -2974,7 +3068,7 @@ class OvercookedGridworld(object):
         # Nobody can slip
         if np.sum(can_slip) == 0:
             prob = 1
-            outcomes.append([joint_action, make_obs(next_state), prob])
+            outcomes.append(make_outcome(joint_action, next_state, prob))
 
         # One agent can slip
         elif np.sum(can_slip) == 1:
@@ -2984,13 +3078,13 @@ class OvercookedGridworld(object):
             prob = self.p_slip
             if next_state.players[iplayer].has_object():
                 next_state.players[iplayer].remove_object()
-            outcomes.append([joint_action, make_obs(next_state), prob])
+            outcomes.append(make_outcome(joint_action, next_state, prob))
 
             # Held object -----------------------
             prob = 1 - self.p_slip
             if not next_state.players[iplayer].has_object():
                 next_state.players[iplayer].set_object(held_objs[iplayer])
-            outcomes.append([joint_action, make_obs(next_state), prob])
+            outcomes.append(make_outcome(joint_action, next_state, prob))
 
         # Both players can slip
         elif np.sum(can_slip) == 2:
@@ -3000,7 +3094,7 @@ class OvercookedGridworld(object):
             for iplayer in range(2):
                 if next_state.players[iplayer].has_object():
                     next_state.players[iplayer].remove_object()
-            outcomes.append([joint_action, make_obs(next_state), prob])
+            outcomes.append(make_outcome(joint_action, next_state, prob))
             # print(f'BL: {[player.has_object() for player in next_state.players]}')
 
             # Only one (ego) player lost object (x2) ------------------
@@ -3010,7 +3104,7 @@ class OvercookedGridworld(object):
                     next_state.players[iplayer].remove_object()
                 if not next_state.players[int(not iplayer)].has_object():
                     next_state.players[int(not iplayer)].set_object(held_objs[int(not iplayer)])
-                outcomes.append([joint_action, make_obs(next_state), prob])
+                outcomes.append(make_outcome(joint_action, next_state, prob))
                 # print(f'1L[{iplayer}]: {[player.has_object() for player in next_state.players]}')
 
             # Both held object ---------------------------------
@@ -3018,7 +3112,7 @@ class OvercookedGridworld(object):
             for iplayer in range(2):
                 if not next_state.players[iplayer].has_object():
                     next_state.players[iplayer].set_object(held_objs[iplayer])
-            outcomes.append([joint_action, make_obs(next_state), prob])
+            outcomes.append(make_outcome(joint_action, next_state, prob))
             # print(f'BL: {[player.has_object() for player in next_state.players]}')
 
         # VALIDATION ------------------
