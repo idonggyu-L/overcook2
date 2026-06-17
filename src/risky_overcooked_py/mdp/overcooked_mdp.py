@@ -1368,12 +1368,14 @@ class OvercookedGridworld(object):
                     pots.append(pot_pos)
         return pots
 
-    def _safe_walk_distance(self, start, goal_locs):
+    def _safe_walk_distance(self, start, goal_locs, block_water=True):
         """BFS step-distance from `start` to the nearest cell ORTHOGONALLY ADJACENT
-        to any goal in `goal_locs`. Only floor (' ') is traversable; ACTIVE water
-        ('W') is blocked, so the risky shortcut is invisible until a subgoal clears
-        it (the cell flips to ' '). `start` is always a valid source even if it is
-        currently on water. Returns int steps, or None if unreachable."""
+        to any goal in `goal_locs`. floor (' ') and 'G' are traversable. If
+        `block_water` (default), ACTIVE water 'W' is BLOCKED -- the risky shortcut is
+        gated behind a subgoal clearing it -- which is correct for an agent CARRYING an
+        object (a slip would drop it). For an EMPTY agent there is nothing to drop, so
+        water is harmless: pass `block_water=False` to let it cut straight through.
+        `start` is always a valid source even if currently on water. int steps or None."""
         if not goal_locs:
             return None
         goal_set = set(tuple(g) for g in goal_locs)
@@ -1394,8 +1396,9 @@ class OvercookedGridworld(object):
                 if (nx, ny) in visited:
                     continue
                 # Walkable = ' ' (floor + cleared water) and 'G' (subgoal button);
-                # ACTIVE water 'W' stays blocked so the risky shortcut is gated.
-                if self.terrain_mtx[ny][nx] not in (' ', 'G'):
+                # ACTIVE water 'W' is blocked only when block_water (carrying agent).
+                walkable = (' ', 'G') if block_water else (' ', 'G', 'W')
+                if self.terrain_mtx[ny][nx] not in walkable:
                     continue
                 visited.add((nx, ny))
                 q.append(((nx, ny), d + 1))
@@ -1473,10 +1476,10 @@ class OvercookedGridworld(object):
                 if p.held_object is not None:
                     continue
                 for s in disp:
-                    f = self._safe_walk_distance(p.position, [s])
+                    f = self._safe_walk_distance(p.position, [s], block_water=False)  # empty fetch: water harmless
                     cands.append(((unreach if f is None else f) + disp_carry[s], 0.0))
                 for s in counter_srcs:
-                    f = self._safe_walk_distance(p.position, [s])
+                    f = self._safe_walk_distance(p.position, [s], block_water=False)  # empty fetch: water harmless
                     cands.append(((unreach if f is None else f) + cnt_carry[s],
                                   cnt_carry[s]))
             if cands:
@@ -1522,7 +1525,10 @@ class OvercookedGridworld(object):
             if not goals:
                 potentials.append(0.0)
                 continue
-            d = self._safe_walk_distance(player.position, goals)
+            # EMPTY agent (heading to a dispenser to fetch) has nothing to drop -> water
+            # is harmless -> pass straight through; a CARRYING agent blocks water (risk).
+            d = self._safe_walk_distance(player.position, goals,
+                                         block_water=player.has_object())
             potentials.append(-unreach if d is None else -float(d))
         return potentials
 
